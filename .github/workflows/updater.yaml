@@ -1,36 +1,123 @@
+name: Proxy Updater
 
-name: PROXY Updater
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
-    inputs:
-      logLevel:
-        description: Log level
-        required: true
-        default: warning
-        type: choice
-        options:
-          - info
-          - warning
-          - debug
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v2
-      - name: Shell Writer Mode
-        id: shell_writer
-        run: curl -sL ${{ secrets.GIT_UPDATER }} -o updater.sh
-      - name: Run Shell Script
-        id: shell_script_run
-        run: chmod +x updater.sh&&bash ./updater.sh&&rm -r *.sh
 
-    env:
-      GIT_UPDATER: ${{ secrets.GIT_UPDATER }}
-      URL_HTTP: ${{ secrets.URL_HTTP }}
-      URL_SOCKS4: ${{ secrets.URL_SOCKS4 }}
-      URL_SOCKS5: ${{ secrets.URL_SOCKS5 }}
-      GIT_EMAIL: ${{ secrets.GIT_EMAIL }}
-      GIT_NAME: ${{ secrets.GIT_NAME }}
-      GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+permissions:
+  contents: write
+
+concurrency:
+  group: proxy-updater
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Branch tip, so a run that waited in the queue does not start from an old commit.
+          ref: ${{ github.ref_name }}
+
+      - name: Download updater and sources
+        env:
+          SOURCES_LINK: ${{ secrets.URLS }}
+          UPDATER_LINK: ${{ secrets.UPDATER }}
+          LAB_USER: ${{ secrets.LAB_USER }}
+          LAB_TOKEN: ${{ secrets.LAB_TOKEN }}
+        run: |
+          # Kept outside the repository, so these files can never be committed.
+          dir="${RUNNER_TEMP}/updater"
+          mkdir -p "$dir"
+
+          # Errors are hidden on purpose: Git prints the address in them.
+          download() {
+            local link="${1%%\?*}" target="$2" repo="" branch file clone
+            if [[ "$link" =~ ^https://gitlab\.com/-/snippets/([0-9]+)/raw/([^/]+)/(.+)$ ]]; then
+              repo="snippets/${BASH_REMATCH[1]}" branch="${BASH_REMATCH[2]}" file="${BASH_REMATCH[3]}"
+            elif [[ "$link" =~ ^https://gitlab\.com/(.+)/-/(raw|blob)/([^/]+)/(.+)$ ]]; then
+              repo="${BASH_REMATCH[1]}" branch="${BASH_REMATCH[3]}" file="${BASH_REMATCH[4]}"
+            fi
+
+            if [[ -n "$repo" ]]; then
+              clone="$(mktemp -d)"
+              GIT_TERMINAL_PROMPT=0 timeout 60 git \
+                -c credential.helper= \
+                -c 'credential.https://gitlab.com.helper=!f() { test "$1" = get && echo "username=${LAB_USER:-oauth2}" && echo "password=${LAB_TOKEN}"; }; f' \
+                clone --quiet --depth 1 --branch "$branch" \
+                "https://gitlab.com/${repo}.git" "$clone" 2>/dev/null &&
+                cp "$clone/$file" "$target" 2>/dev/null
+            else
+              curl --fail --silent --location --proto '=https' --max-time 60 --output "$target" "$1"
+            fi
+          }
+
+          get() {
+            local name="$1" link="${2//[[:space:]]/}" target="$3" attempt
+            if [[ -z "$link" ]]; then
+              echo "::error::Secret ${name} is not set"
+              exit 1
+            fi
+            for attempt in 1 2 3; do
+              if download "$link" "$target"; then
+                echo "${name}: downloaded"
+                return
+              fi
+              sleep $((attempt * 5))
+            done
+            echo "::error::The link in secret ${name} could not be downloaded (wrong link, or wrong LAB_USER or LAB_TOKEN)"
+            exit 1
+          }
+
+          if [[ -z "$LAB_TOKEN" ]]; then
+            echo "::error::Secret LAB_TOKEN is not set"
+            exit 1
+          fi
+
+          get URLS "$SOURCES_LINK" "$dir/sources.json"
+          get UPDATER "$UPDATER_LINK" "$dir/updater.py"
+
+          if ! python3 -m py_compile "$dir/updater.py" 2>/dev/null; then
+            echo "::error::The link in secret UPDATER did not return a valid Python file"
+            exit 1
+          fi
+
+      - name: Collect Proxies Node.
+        env:
+          URL_HTTP: ${{ secrets.URL_HTTP }}
+          URL_SOCKS4: ${{ secrets.URL_SOCKS4 }}
+          URL_SOCKS5: ${{ secrets.URL_SOCKS5 }}
+        run: python3 "${RUNNER_TEMP}/updater/updater.py"
+
+      - name: Commit and push
+        env:
+          GIT_NAME: ${{ secrets.GIT_NAME }}
+          GIT_EMAIL: ${{ secrets.GIT_EMAIL }}
+        run: |
+          git add -- http.txt socks4.txt socks5.txt LATEST_UPDATE README.md
+          if git diff --cached --quiet; then
+            echo "Nothing changed, no commit needed."
+            exit 0
+          fi
+
+          git config user.name "${GIT_NAME:-github-actions[bot]}"
+          git config user.email "${GIT_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}"
+          git commit --quiet -m "Update Proxy List: $(date -u)"
+
+          for attempt in 1 2 3 4 5; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed, syncing with the remote branch."
+            if ! git pull --rebase origin "${GITHUB_REF_NAME}"; then
+              git rebase --abort || true
+              echo "::error::Could not rebase on the remote branch. The next run will start clean."
+              exit 1
+            fi
+            sleep $((attempt * 2))
+          done
+          echo "::error::Push failed after 5 attempts."
+          exit 1
